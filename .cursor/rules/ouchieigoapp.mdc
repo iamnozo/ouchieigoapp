@@ -1,0 +1,125 @@
+---
+description: Ouchi Eigo Log の開発ルール（アーキテクチャ・命名・エラー処理・UI・テスト）
+globs: ["**/*.swift", "project.yml"]
+---
+
+# Ouchi Eigo Log — 開発ルール
+
+## 技術スタック
+
+- **言語**: Swift 6.0（strict concurrency: targeted）
+- **UI**: SwiftUI
+- **永続化**: SwiftData（Schema バージョニング + MigrationPlan 使用）
+- **最低**: iOS 17.0
+- **構成**: MVVM。View は ViewModel を参照し、永続化・集計ロジックは ViewModel / Service / Model に置く。外部ライブラリは使わない（Apple 純正のみ）。
+
+---
+
+## アーキテクチャ
+
+### View（SwiftUI）
+
+- `struct XxxView: View` または `struct XxxSheet: View` / `struct XxxPage: View`（オンボーディング等）
+- 表示とユーザー操作のみ。`ModelContext` の insert/delete/save は ViewModel または Model の静的メソッドに委譲する。
+- View 内では `@Environment(\.modelContext)` / `@Environment(\.inputLogService)` / `@Query` を取得し、`@State private var viewModel = XxxViewModel()` で ViewModel を保持。
+- 画面を細かく分ける場合は `private var greetingSection: some View` のように computed でセクション名を付ける。
+
+### ViewModel
+
+- `@Observable final class XxxViewModel`。View から `viewModel.refresh(context:logService:)` や `viewModel.addQuickLog(...)` を呼ぶ。
+- 永続化が必要な操作は `ModelContext` を引数で受け取り、`context.saveOrReturnError()` で保存。失敗時は `errorMessage: String?` をセットする（後述のエラー処理方針に従う）。
+
+### Service
+
+- `@Observable final class XxxService`（例: `InputLogService`, `MilestoneService`）。`InputLogService` は Environment で注入。集計・フィルタ・ストリーク・マイルストーン判定は Service に集約。
+
+### Model（SwiftData）
+
+- `@Model final class Xxx`（ChildProfile, InputLog, OutputLog, Material, Milestone）。初期データ作成は `ChildProfile.createWithDefaults(...)` のように静的メソッドで行い、戻り値で `Error?` を返す設計にする。
+
+---
+
+## 命名規則
+
+- **View**: `XxxView`, `XxxSheet`, `XxxPage`（例: HomeView, AddLogSheet, OnboardingProfilePage）
+- **ViewModel**: `XxxViewModel`（例: HomeViewModel, MaterialListViewModel）
+- **Service**: `XxxService`（例: InputLogService, MilestoneService）
+- **Model**: 単数形・PascalCase（ChildProfile, InputLog, Material）
+- **定数・テーマ**: `AppTheme.xxx`（色・角丸・パディング）, `AppConstants.xxx`（目標時間・ティア・デフォルト教材など）
+- **セクション / 部品**: `private var sectionName: some View` または `private func rowLabel(...) -> some View`（camelCase）
+- **テストスイート/メソッド**: `@Suite("Xxx - サブ名")`、`@Test func 振る舞いを表すcamelCase()`（例: `createWithDefaultsMakesProfileAndMaterials`）
+
+---
+
+## エラー処理
+
+- **保存は必ず明示的にハンドリングする**。`try? context.save()` は使わない。
+- **共通ヘルパー**: `ModelContext.saveOrReturnError() -> Error?` を使う。成功時は `nil`、失敗時は `Error` を返す。
+- **削除＋保存**: `modelContext.deleteAndSave(_:at:) -> Bool` を使い、戻り値が `false` のときは View 側でエラー表示する。
+- **ViewModel の保存失敗時**:
+  - `var errorMessage: String?` を用意し、保存失敗時に `errorMessage = "保存できませんでした"` をセットする。
+  - 成功時のみ dismiss や refresh を行う（失敗時は `return` して dismiss しない）。
+- **View での表示**: `.alert("保存できませんでした", isPresented: Binding(get: { viewModel.errorMessage != nil }, set: { if !$0 { viewModel.errorMessage = nil } })) { Button("OK", role: .cancel) { viewModel.errorMessage = nil } }` でアラートを出し、OK で `errorMessage = nil` に戻す。
+- **起動時エラー**: ModelContainer の作成失敗時、リリースビルドでは `fatalError` ではなく「データを読み込めませんでした」を表示して安全に終了する（DEBUG では `fatalError` 可）。
+
+---
+
+## UI・アクセシビリティ
+
+### ダークモード
+
+- 色は **AppTheme** に集約する。背景・表面・テキストはアダプティブにする。
+  - `AppTheme.background` = `Color(uiColor: .systemBackground)`
+  - `AppTheme.surface` = `Color(uiColor: .secondarySystemBackground)`
+  - `AppTheme.textPrimary` = `Color(uiColor: .label)` / `AppTheme.textSecondary` = `Color(uiColor: .secondaryLabel)`
+- 新規で固定の `Color(hex:)` を View に書かず、既存の `AppTheme.xxx` を利用する。
+
+### Dynamic Type
+
+- フォントは **セマンティック** を優先する。`.font(.system(size: 15, weight: ...))` のような固定 pt は避け、`.font(.body)` / `.font(.subheadline.weight(.medium))` / `.font(.caption)` / `.font(.title2.bold())` 等を使う。
+- レイアウトで固定の `height` を使う場合は、テキストがはみ出さないよう `@ScaledMetric` の利用を検討する。
+
+### テーマ・部品
+
+- カード・情報ブロックは `AppTheme` の角丸・パディングを使い、`.infoSectionStyle()` / `.cardStyle()` で統一する。
+- TabBar の見た目は `.toolbarBackground(AppTheme.surface, for: .tabBar)` 等の SwiftUI ネイティブで指定する（`UITabBar.appearance()` は使わない）。
+
+---
+
+## コメント
+
+- **コメントは日本語で書く**。`///` で API ドキュメント、`//` で行コメント。
+- 定数・メソッドの意図が分かるように、必要に応じて 1 行で説明を付ける（例: `/// 保存を実行し、失敗時はエラーを返す。成功時は nil。`）。
+
+---
+
+## 定数・ハードコード
+
+- マジックナンバーや文言は **AppConstants** に集約する。
+  - 目標時間: `goalHoursDefault`, `goalHoursMin`, `goalHoursMax`, `goalHoursStep`, `goalHoursPresets`
+  - ゲージ: `progressGaugeTiers`
+  - デフォルト教材: `defaultMaterialDefs`（名前・カテゴリ・アイコン）
+- 既存の「2000」「500」「10000」等は `AppConstants.xxx` の参照に置き換える。
+
+---
+
+## テスト（OuchiEigoAppTests）
+
+- **フレームワーク**: Swift Testing（`import Testing`）。`@Suite("スイート名")` と `@Test func テスト名()` を使う。
+- **ターゲット**: `@testable import OuchiEigoApp` でアプリをインポート。
+- **アサート**: `#expect(条件)` で検証する。
+- **MainActor**: SwiftData や UI に依存するテストは `@MainActor @Test` を付ける。
+- **SwiftData**: テスト用コンテナは `ModelConfiguration(isStoredInMemoryOnly: true)` でインメモリにする。必要なモデルを `for: ChildProfile.self, Material.self, ...` で列挙する。
+- **スイート分割**: 役割ごとに `@Suite("ViewModel名 - サブ名")` で分ける（例: `"ProgressGaugeView - Milestone Text"`, `"MilestoneService - Hour Milestones"`）。
+- **テスト名**: 振る舞いが分かる camelCase（例: `totalMinutesWithStartingHours`, `createWithDefaultsMakesProfileAndMaterials`, `saveLogGuardUnderOneMinute`）。
+- **新機能**: 集計・マイルストーン・ViewModel の計算プロパティや保存フローには、既存スタイルに合わせてテストを追加する。
+
+---
+
+## 禁止・注意
+
+- 外部ライブラリは追加しない（Apple 純正のみ）。
+- `try? context.save()` でエラーを握りつぶさない。必ず `saveOrReturnError()` と ViewModel の `errorMessage` でユーザーに伝える。
+- `fatalError` は起動時の ModelContainer 失敗時のみ。リリースではメッセージ表示＋安全終了にすること。
+- View に保存ロジックを書かず、ViewModel のメソッドに委譲する（例: MaterialListView のお気に入りトグルは MaterialListViewModel.toggleFavorite で実行）。
+- `.cursor/rules` と docs/PROJECT_REVIEW.md の重大な指摘はリリース前に解消する。
